@@ -1,6 +1,6 @@
 //! Native Win32 GUI (native-windows-gui)
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -190,6 +190,38 @@ fn confirm(msg: &str, owner: Option<Owner>) -> bool {
     message_box(owner.and_then(|o| o.handle.hwnd()).map(|h| h as isize), msg, MB_YESNO | MB_ICONQUESTION) == IDYES
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverwriteAnswer {
+    Yes,
+    YesToAll,
+    No,
+    /// Closed with Esc or the title bar X (or Alt+F4): cancel the whole decryption.
+    CancelAll,
+}
+
+/// Result returned by a relabelled message box when it is closed with Esc / X / Alt+F4.
+const CLOSED_BY_USER: i32 = 1000;
+
+/// Overwrite question with "예" / "모두 예 (All)" / "아니오" buttons.
+/// Esc or the title bar X (or Alt+F4) cancels everything.
+fn confirm_overwrite(msg: &str, owner: Option<Owner>) -> OverwriteAnswer {
+    use windows::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES, MB_DEFBUTTON1, MB_ICONQUESTION, MB_YESNOCANCEL};
+    // A Yes/No/Cancel box with its No and Cancel buttons relabelled.
+    let answer = message_box_ex(
+        owner.and_then(|o| o.handle.hwnd()).map(|h| h as isize),
+        msg,
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1,
+        &[(IDNO.0, "모두 예 (All)"), (IDCANCEL.0, "아니오")],
+        Some(CLOSED_BY_USER),
+    );
+    match answer {
+        IDYES => OverwriteAnswer::Yes,
+        IDNO => OverwriteAnswer::YesToAll,
+        a if a.0 == CLOSED_BY_USER => OverwriteAnswer::CancelAll,
+        _ => OverwriteAnswer::No,
+    }
+}
+
 /// Information / error popups owned by `window` and centred over it.
 fn popup_info(window: &nwg::Window, msg: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK};
@@ -215,7 +247,46 @@ fn popup_error_owned(owner: Option<Owner>, msg: &str) {
 static CENTER_OWNER: AtomicIsize = AtomicIsize::new(0);
 static CENTER_HOOK: AtomicIsize = AtomicIsize::new(0);
 
-/// CBT hook: when the message box is activated, move it to the centre of its owner (one shot).
+thread_local! {
+    /// Button relabelling (control id, NUL-terminated text) applied by the hook to the next message box.
+    static BUTTON_TEXTS: RefCell<Vec<(i32, Vec<u16>)>> = const { RefCell::new(Vec::new()) };
+    /// When set, the next message box returns this value when closed with Esc / X / Alt+F4
+    /// (otherwise Windows treats that like the Cancel button).
+    static CLOSE_RESULT: Cell<Option<i32>> = const { Cell::new(None) };
+    /// Original window procedure of the subclassed message box.
+    static BOX_PROC: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Window procedure put in front of the message box's own: ends it with `CLOSE_RESULT`
+/// on a close request from the title bar, Alt+F4 or Esc.
+unsafe extern "system" fn box_close_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ESCAPE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, EndDialog, IDCANCEL, SC_CLOSE, WM_COMMAND, WM_SYSCOMMAND, WNDPROC,
+    };
+    let close_request = (msg == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_CLOSE as usize)
+        // Esc arrives as the Cancel button's command, like a click on it; tell them apart by the
+        // Esc key being held down while the command is handled.
+        || (msg == WM_COMMAND
+            && (wparam.0 & 0xFFFF) as i32 == IDCANCEL.0
+            && unsafe { GetKeyState(VK_ESCAPE.0 as i32) } < 0);
+    if close_request && let Some(result) = CLOSE_RESULT.get() {
+        let _ = unsafe { EndDialog(hwnd, result as isize) };
+        return LRESULT(0);
+    }
+    // SAFETY: BOX_PROC holds the message box's original WNDPROC, saved when it was subclassed.
+    let orig: WNDPROC = unsafe { std::mem::transmute(BOX_PROC.get()) };
+    unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+}
+
+/// CBT hook: when the message box is activated, move it to the centre of its owner and
+/// relabel its buttons (one shot).
 unsafe extern "system" fn center_over_owner(
     code: i32,
     wparam: windows::Win32::Foundation::WPARAM,
@@ -223,15 +294,25 @@ unsafe extern "system" fn center_over_owner(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetWindowRect, SetWindowPos, UnhookWindowsHookEx, HCBT_ACTIVATE, HHOOK, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER,
+        CallNextHookEx, GetWindowRect, SetDlgItemTextW, SetWindowLongPtrW, SetWindowPos, UnhookWindowsHookEx,
+        GWLP_WNDPROC, HCBT_ACTIVATE, HHOOK, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     };
     if code == HCBT_ACTIVATE as i32 {
         let dialog = HWND(wparam.0 as *mut _);
-        let owner = HWND(CENTER_OWNER.load(Ordering::Relaxed) as *mut _);
+        let owner = CENTER_OWNER.swap(0, Ordering::Relaxed);
         let (mut o, mut d) = (RECT::default(), RECT::default());
         unsafe {
-            if GetWindowRect(owner, &mut o).is_ok() && GetWindowRect(dialog, &mut d).is_ok() {
+            for (id, text) in BUTTON_TEXTS.with(|b| std::mem::take(&mut *b.borrow_mut())) {
+                let _ = SetDlgItemTextW(dialog, id, windows::core::PCWSTR(text.as_ptr()));
+            }
+            if CLOSE_RESULT.get().is_some() {
+                let orig = SetWindowLongPtrW(dialog, GWLP_WNDPROC, box_close_proc as *const () as isize);
+                BOX_PROC.set(orig);
+            }
+            if owner != 0
+                && GetWindowRect(HWND(owner as *mut _), &mut o).is_ok()
+                && GetWindowRect(dialog, &mut d).is_ok()
+            {
                 let x = o.left + ((o.right - o.left) - (d.right - d.left)) / 2;
                 let y = o.top + ((o.bottom - o.top) - (d.bottom - d.top)) / 2;
                 let _ = SetWindowPos(dialog, None, x.max(0), y.max(0), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -251,6 +332,18 @@ fn message_box(
     msg: &str,
     style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
 ) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
+    message_box_ex(owner_hwnd, msg, style, &[], None)
+}
+
+/// `message_box` with some buttons relabelled: `buttons` holds (button id such as IDNO, text).
+/// With `close_result`, closing the box with Esc / X / Alt+F4 returns that value instead of IDCANCEL.
+fn message_box_ex(
+    owner_hwnd: Option<isize>,
+    msg: &str,
+    style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
+    buttons: &[(i32, &str)],
+    close_result: Option<i32>,
+) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -260,11 +353,13 @@ fn message_box(
     let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(Some(0)).collect() };
     let (text, title) = (wide(msg), wide(TITLE));
     unsafe {
-        if let Some(owner) = owner_hwnd {
-            CENTER_OWNER.store(owner, Ordering::Relaxed);
-            if let Ok(hook) = SetWindowsHookExW(WH_CBT, Some(center_over_owner), None, GetCurrentThreadId()) {
-                CENTER_HOOK.store(hook.0 as isize, Ordering::Relaxed);
-            }
+        CENTER_OWNER.store(owner_hwnd.unwrap_or(0), Ordering::Relaxed);
+        BUTTON_TEXTS.with(|b| *b.borrow_mut() = buttons.iter().map(|&(id, t)| (id, wide(t))).collect());
+        CLOSE_RESULT.set(close_result);
+        if (owner_hwnd.is_some() || !buttons.is_empty() || close_result.is_some())
+            && let Ok(hook) = SetWindowsHookExW(WH_CBT, Some(center_over_owner), None, GetCurrentThreadId())
+        {
+            CENTER_HOOK.store(hook.0 as isize, Ordering::Relaxed);
         }
         let answer = MessageBoxW(
             owner_hwnd.map(|h| HWND(h as *mut _)),
@@ -273,6 +368,8 @@ fn message_box(
             style,
         );
         // Normally removed by the hook itself; make sure it never outlives the box.
+        BUTTON_TEXTS.with(|b| b.borrow_mut().clear());
+        CLOSE_RESULT.set(None);
         let hook = CENTER_HOOK.swap(0, Ordering::Relaxed);
         if hook != 0 {
             let _ = UnhookWindowsHookEx(HHOOK(hook as *mut _));
@@ -344,21 +441,25 @@ fn process_files(files: Vec<PathBuf>, owner: Option<Owner>) {
     let creds = Arc::new(creds);
 
     // Confirm overwrites up front so the batch can then run unattended.
-    // Files whose overwrite the user declines are left out of the batch altogether.
-    let jobs: Vec<Job> = files
-        .iter()
-        .filter_map(|file| {
-            let output = file.with_file_name(pgp_ops::output_name(file));
-            let overwrite = output.exists();
-            if overwrite
-                && !confirm(&format!("이미 파일이 있습니다. 덮어쓰시겠습니까?\n\n{}", output.display()), owner)
-            {
-                return None;
+    // Files whose overwrite the user declines are left out of the batch altogether;
+    // after "모두 예 (All)" the remaining files are overwritten without asking;
+    // closing the question with X cancels the whole run (nothing has been decrypted yet).
+    let mut overwrite_all = false;
+    let mut jobs: Vec<Job> = Vec::with_capacity(files.len());
+    for file in &files {
+        let output = file.with_file_name(pgp_ops::output_name(file));
+        let overwrite = output.exists();
+        if overwrite && !overwrite_all {
+            match confirm_overwrite(&format!("이미 파일이 있습니다. 덮어쓰시겠습니까?\n\n{}", output.display()), owner) {
+                OverwriteAnswer::Yes => {}
+                OverwriteAnswer::YesToAll => overwrite_all = true,
+                OverwriteAnswer::No => continue,
+                OverwriteAnswer::CancelAll => return,
             }
-            let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0).max(1);
-            Some(Job { file: file.clone(), output, overwrite, size })
-        })
-        .collect();
+        }
+        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0).max(1);
+        jobs.push(Job { file: file.clone(), output, overwrite, size });
+    }
     if jobs.is_empty() {
         return;
     }
@@ -807,7 +908,6 @@ struct BatchUi {
     summary: nwg::Label,
     list: nwg::ListView,
     bar: nwg::ProgressBar,
-    open_btn: nwg::Button,
     close_btn: nwg::Button,
     notice: nwg::Notice,
     /// Text currently shown in the status column, so only changed rows are redrawn.
@@ -815,6 +915,16 @@ struct BatchUi {
 }
 
 const BAR_MAX: u32 = 1000;
+
+/// Result list column widths; the batch window width follows from these.
+const FILE_COL_W: i32 = 440;
+const STATUS_COL_W: i32 = 220;
+/// Room for the list's vertical scrollbar and border.
+const LIST_EXTRA_W: i32 = 20;
+const MARGIN: i32 = 15;
+const BTN_W: i32 = 110;
+const BATCH_CONTENT_W: i32 = FILE_COL_W + STATUS_COL_W + LIST_EXTRA_W;
+const BATCH_W: i32 = BATCH_CONTENT_W + 2 * MARGIN;
 
 fn status_text(st: &Status, pct: u64) -> String {
     match st {
@@ -831,51 +941,43 @@ fn run_batch_window(jobs: Vec<Job>, creds: Arc<Credentials>, owner: Option<Owner
         summary: Default::default(),
         list: Default::default(),
         bar: Default::default(),
-        open_btn: Default::default(),
         close_btn: Default::default(),
         notice: Default::default(),
         shown: RefCell::new(Vec::new()),
     };
     let mut build = || -> Result<(), nwg::NwgError> {
         nwg::Window::builder()
-            .size((660, 420))
-            .position(child_position(owner, (660, 420), "batch"))
+            .size((BATCH_W, 420))
+            .position(child_position(owner, (BATCH_W, 420), "batch"))
             .title("MyPgpDecrypt")
             .parent(owner.map(|o| o.handle))
             .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE)
             .build(&mut ui.window)?;
         set_window_icon(&ui.window);
-        fit_client_area(&ui.window, (660, 414));
+        fit_client_area(&ui.window, (BATCH_W, 414));
         nwg::Label::builder()
             .text("")
-            .position((15, 12))
-            .size((630, 24))
+            .position((MARGIN, 12))
+            .size((BATCH_CONTENT_W, 24))
             .parent(&ui.window)
             .build(&mut ui.summary)?;
         nwg::ListView::builder()
-            .position((15, 42))
-            .size((630, 270))
+            .position((MARGIN, 42))
+            .size((BATCH_CONTENT_W, 270))
             .list_style(nwg::ListViewStyle::Detailed)
             .ex_flags(nwg::ListViewExFlags::FULL_ROW_SELECT | nwg::ListViewExFlags::GRID)
             .parent(&ui.window)
             .build(&mut ui.list)?;
         nwg::ProgressBar::builder()
             .range(0..BAR_MAX)
-            .position((15, 324))
-            .size((630, 22))
+            .position((MARGIN, 324))
+            .size((BATCH_CONTENT_W, 22))
             .parent(&ui.window)
             .build(&mut ui.bar)?;
         nwg::Button::builder()
-            .text("폴더 열기")
-            .position((415, 366))
-            .size((110, 32))
-            .enabled(false)
-            .parent(&ui.window)
-            .build(&mut ui.open_btn)?;
-        nwg::Button::builder()
             .text("취소")
-            .position((535, 366))
-            .size((110, 32))
+            .position((BATCH_W - MARGIN - BTN_W, 366))
+            .size((BTN_W, 32))
             .parent(&ui.window)
             .build(&mut ui.close_btn)?;
         nwg::Notice::builder().parent(&ui.window).build(&mut ui.notice)?;
@@ -890,13 +992,13 @@ fn run_batch_window(jobs: Vec<Job>, creds: Arc<Credentials>, owner: Option<Owner
     ui.list.insert_column(nwg::InsertListViewColumn {
         index: Some(0),
         fmt: None,
-        width: Some(300),
+        width: Some(FILE_COL_W),
         text: Some("파일".into()),
     });
     ui.list.insert_column(nwg::InsertListViewColumn {
         index: Some(1),
         fmt: None,
-        width: Some(310),
+        width: Some(STATUS_COL_W),
         text: Some("상태".into()),
     });
     let initial: Vec<Status> = jobs.iter().map(|_| Status::Pending).collect();
@@ -979,12 +1081,6 @@ fn run_batch_window(jobs: Vec<Job>, creds: Arc<Credentials>, owner: Option<Owner
                     nwg::stop_thread_dispatch();
                 }
             }
-            Event::OnButtonClick if h == ui.open_btn.handle => {
-                let st = shared2.status.lock().unwrap();
-                if let Some(job) = jobs2.iter().zip(st.iter()).find(|(_, s)| matches!(s, Status::Done(_))).map(|(j, _)| j) {
-                    open_in_explorer(&job.output);
-                }
-            }
             Event::OnWindowClose if h == ui.window.handle => {
                 shared2.cancel.store(true, Ordering::Relaxed);
                 nwg::stop_thread_dispatch();
@@ -1039,18 +1135,10 @@ fn batch_refresh(ui: &BatchUi, jobs: &[Job], shared: &BatchShared, total_bytes: 
         ui.summary.set_text(&format!("완료 {ok}개, 실패 {failed}개"));
         ui.close_btn.set_text("닫기");
         ui.close_btn.set_enabled(true);
-        ui.open_btn.set_enabled(ok > 0);
         if failed == 0 {
             ui.bar.set_pos(BAR_MAX);
         }
     } else {
         ui.summary.set_text(&format!("복호화 중… ({}/{})", finished_n.min(jobs.len()), jobs.len()));
     }
-}
-
-fn open_in_explorer(path: &Path) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("explorer")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
-        .spawn();
 }

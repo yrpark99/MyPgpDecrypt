@@ -19,6 +19,8 @@ pub fn register() -> Result<()> {
         let (key, _) = hkcu.create_subkey(verb_path(ext))?;
         key.set_value("", &MENU_TEXT)?;
         key.set_value("Icon", &format!("\"{exe}\",0"))?;
+        // Default (Document) hides the verb for more than 15 selected files; Player allows up to 100.
+        key.set_value("MultiSelectModel", &"Player")?;
         let (cmd, _) = key.create_subkey("command")?;
         cmd.set_value("", &format!("\"{exe}\" \"%1\""))?;
     }

@@ -162,7 +162,7 @@ fn decrypt_inner(
     };
     let (mut msg, _) = msg
         .decrypt_the_ring(ring, true)
-        .context("decryption failed (key mismatch or wrong passphrase)")?;
+        .context("decryption failed")?;
     if msg.is_compressed() {
         msg = msg.decompress().context("decompression failed")?;
     }

@@ -10,7 +10,7 @@ use windows::Win32::System::Console::{
 };
 
 use crate::cli::{self, Action, Args};
-use crate::{secure_store, ui};
+use crate::{collect, secure_store, ui};
 
 /// True if the standard handle exists and refers to something usable (console, pipe or file).
 fn std_handle_usable(which: STD_HANDLE) -> bool {
@@ -73,8 +73,15 @@ pub fn run(argv: Vec<OsString>) -> i32 {
             0
         }
         Action::Run if console && !args.files.is_empty() => run_cli(&args),
-        Action::Run => {
+        Action::Run if args.files.is_empty() => {
             ui::run(args.files);
+            0
+        }
+        // Explorer starts one process per selected file: merge them into one window.
+        Action::Run => {
+            if let Some(files) = collect::gather(args.files) {
+                ui::run(files);
+            }
             0
         }
     }
